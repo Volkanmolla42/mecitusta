@@ -1,65 +1,82 @@
 import "server-only";
 
+import { cache } from "react";
+import { unstable_cache } from "next/cache";
 import { ConvexHttpClient } from "convex/browser";
 import { api } from "@convex/_generated/api";
+import type { Id } from "@convex/_generated/dataModel";
 
 function getConvexHttpClient() {
   const convexUrl = process.env.NEXT_PUBLIC_CONVEX_URL;
   return convexUrl ? new ConvexHttpClient(convexUrl) : null;
 }
 
-export async function getPublicProductBySlug(slug: string) {
-  const client = getConvexHttpClient();
-  if (!client) return null;
+const fetchProductBySlugCached = unstable_cache(
+  async (slug: string) => {
+    const client = getConvexHttpClient();
+    if (!client) return null;
+    return client.query(api.products.getBySlug, { slug });
+  },
+  ["public-product-by-slug"],
+  { revalidate: 3600, tags: ["public-data"] },
+);
 
-  return client.query(api.products.getBySlug, { slug });
-}
+export const getPublicProductBySlug = cache(async (slug: string) => {
+  return fetchProductBySlugCached(slug);
+});
 
-export async function getPublicCategoryBySlug(slug: string) {
-  const client = getConvexHttpClient();
-  if (!client) return null;
+const fetchCategoryBySlugCached = unstable_cache(
+  async (slug: string) => {
+    const client = getConvexHttpClient();
+    if (!client) return null;
+    return client.query(api.categories.getBySlug, { slug });
+  },
+  ["public-category-by-slug"],
+  { revalidate: 3600, tags: ["public-data"] },
+);
 
-  return client.query(api.categories.getBySlug, { slug });
-}
+export const getPublicCategoryBySlug = cache(async (slug: string) => {
+  return fetchCategoryBySlugCached(slug);
+});
 
-export async function getPublicCategories() {
-  const client = getConvexHttpClient();
-  if (!client) return [];
+const fetchPublicCategoriesCached = unstable_cache(
+  async () => {
+    const client = getConvexHttpClient();
+    if (!client) return [];
 
-  const categories = await client.query(api.categories.list, { onlyActive: true });
-  return categories.filter((category) => category.slug.trim().length > 0);
-}
+    const categories = await client.query(api.categories.list, { onlyActive: true });
+    return categories.filter((category) => category.slug.trim().length > 0);
+  },
+  ["public-categories"],
+  { revalidate: 3600, tags: ["public-data"] },
+);
 
-export async function listPublicCategoriesWithProducts(client: ConvexHttpClient) {
-  const categories = await getPublicCategories();
-  const categoriesWithProducts = await Promise.all(
-    categories.map(async (category) => {
-      const products = await client.query(api.products.listPaginated, {
-        categorySlug: category.slug,
-        paginationOpts: { numItems: 1, cursor: null },
-      });
+export const getPublicCategories = cache(async () => {
+  return fetchPublicCategoriesCached();
+});
 
-      return products.page.length > 0 ? category : null;
-    }),
-  );
+const fetchPublicBrandsCached = unstable_cache(
+  async () => {
+    const client = getConvexHttpClient();
+    if (!client) return [];
 
-  return categoriesWithProducts.filter((category) => category !== null);
-}
+    const brands = await client.query(api.brands.list, {});
+    return brands.filter(
+      (brand) => brand.isActive !== false && brand.slug.trim().length > 0,
+    );
+  },
+  ["public-brands"],
+  { revalidate: 3600, tags: ["public-data"] },
+);
 
-export async function getPublicBrands() {
-  const client = getConvexHttpClient();
-  if (!client) return [];
+export const getPublicBrands = cache(async () => {
+  return fetchPublicBrandsCached();
+});
 
-  const brands = await client.query(api.brands.list, {});
-  return brands.filter(
-    (brand) => brand.isActive !== false && brand.slug.trim().length > 0,
-  );
-}
-
-export async function getPublicBrandBySlug(slug: string) {
+export const getPublicBrandBySlug = cache(async (slug: string) => {
   const brands = await getPublicBrands();
   return brands.find((item) => item.slug === slug) ?? null;
-}
+});
 
 export async function getPublicProductSlugs() {
   const client = getConvexHttpClient();
@@ -74,18 +91,62 @@ export async function getPublicProductSlugs() {
     .filter((slug) => slug.length > 0);
 }
 
-export async function listPublicBrandsWithProducts(client: ConvexHttpClient) {
-  const brands = await getPublicBrands();
-  const brandsWithProducts = await Promise.all(
-    brands.map(async (brand) => {
-      const products = await client.query(api.products.list, {
-        brand: brand.name,
-        limit: 1,
+const fetchPublicProductStatsCached = unstable_cache(
+  async () => {
+    const client = getConvexHttpClient();
+    if (!client) return null;
+    return client.query(api.products.getStats, {});
+  },
+  ["public-product-stats"],
+  { revalidate: 3600, tags: ["public-data"] },
+);
+
+export const getPublicProductStats = cache(async () => {
+  return fetchPublicProductStatsCached();
+});
+
+const fetchPublicRelatedProductsCached = unstable_cache(
+  async (categoryId?: string, categorySlug?: string) => {
+    const client = getConvexHttpClient();
+    if (!client) return [];
+    if (categoryId) {
+      return client.query(api.products.list, {
+        categoryId: categoryId as Id<"categories">,
+        limit: 4,
       });
+    }
+    if (categorySlug) {
+      return client.query(api.products.list, {
+        categorySlug,
+        limit: 4,
+      });
+    }
+    return [];
+  },
+  ["public-related-products"],
+  { revalidate: 3600, tags: ["public-data"] },
+);
 
-      return products.length > 0 ? brand : null;
-    }),
-  );
+export const getPublicRelatedProducts = cache(
+  async (categoryId?: Id<"categories">, categorySlug?: string) => {
+    return fetchPublicRelatedProductsCached(categoryId, categorySlug);
+  },
+);
 
-  return brandsWithProducts.filter((brand) => brand !== null);
+const fetchPublicModelsByBrandsCached = unstable_cache(
+  async (brandsKey: string) => {
+    const client = getConvexHttpClient();
+    if (!client || !brandsKey) return [];
+    const brands = brandsKey.split("|").filter(Boolean);
+    if (brands.length === 0) return [];
+    return client.query(api.products.listModelsByBrand, { brand: brands });
+  },
+  ["public-models-by-brands"],
+  { revalidate: 3600, tags: ["public-data"] },
+);
+
+export async function getPublicModelsByBrands(brands: string[]) {
+  const normalized = [...new Set(brands.map((b) => b.trim()).filter(Boolean))].sort();
+  if (normalized.length === 0) return [];
+  return fetchPublicModelsByBrandsCached(normalized.join("|"));
 }

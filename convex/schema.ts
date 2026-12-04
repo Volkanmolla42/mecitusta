@@ -115,6 +115,8 @@ export default defineSchema({
     .index("by_brand_and_title", ["brand", "title"])
     .index("by_brand_and_oemNumber", ["brand", "oemNumber"])
     .index("by_brand_and_model_and_createdAt", ["brand", "model", "createdAt"])
+    .index("by_condition_and_createdAt", ["condition", "createdAt"])
+    .index("by_inStock_and_createdAt", ["inStock", "createdAt"])
     .searchIndex("search_title", {
       searchField: "title",
       filterFields: ["brand", "model", "categoryId", "condition", "inStock"],

@@ -1,11 +1,8 @@
 import type { MetadataRoute } from "next";
+import { unstable_cache } from "next/cache";
 import { ConvexHttpClient } from "convex/browser";
 import { api } from "@convex/_generated/api";
 import { absoluteUrl } from "@/lib/seo";
-import {
-  listPublicBrandsWithProducts,
-  listPublicCategoriesWithProducts,
-} from "@/lib/seo-data";
 
 export const revalidate = 3600;
 
@@ -55,24 +52,12 @@ async function getSitemapEntries(): Promise<SitemapEntry[]> {
   let productLimit = SITEMAP_URL_LIMIT - staticEntries.length;
 
   try {
-    const categories = await listPublicCategoriesWithProducts(client);
-    categoryEntries.push(
-      ...categories.map((category) => ({
-        slug: category.slug,
-        lastModified: category.updatedAt ?? category.createdAt ?? category._creationTime,
-      })),
-    );
-    productLimit -= categoryEntries.length;
+    const taxonomy = await client.query(api.products.listActiveTaxonomyWithProducts, {});
+    categoryEntries.push(...taxonomy.categories);
+    brandEntries.push(...taxonomy.brands);
+    productLimit -= categoryEntries.length + brandEntries.length;
   } catch (error) {
-    console.error("Could not load category URLs for the sitemap.", error);
-  }
-
-  try {
-    const brands = await listPublicBrandsWithProducts(client);
-    brandEntries.push(...brands.map((brand) => ({ slug: brand.slug })));
-    productLimit -= brandEntries.length;
-  } catch (error) {
-    console.error("Could not load brand URLs for the sitemap.", error);
+    console.error("Could not load category/brand URLs for the sitemap.", error);
   }
 
   const blogEntries: { slug: string; lastModified: number }[] = [];
@@ -85,7 +70,7 @@ async function getSitemapEntries(): Promise<SitemapEntry[]> {
         api.blogs.listSitemapEntries,
         {
           paginationOpts: {
-            numItems: Math.min(1_000, SITEMAP_URL_LIMIT - blogEntries.length),
+            numItems: Math.min(500, SITEMAP_URL_LIMIT - blogEntries.length),
             cursor: blogCursor,
           },
         },
@@ -116,7 +101,7 @@ async function getSitemapEntries(): Promise<SitemapEntry[]> {
 
   try {
     while (!isDone && productEntries.length < productLimit) {
-      const pageSize = Math.min(1_000, productLimit - productEntries.length);
+      const pageSize = Math.min(500, productLimit - productEntries.length);
       const result: SitemapProductPage = await client.query(
         api.products.listPublicSitemapEntries,
         { paginationOpts: { numItems: pageSize, cursor } },
@@ -154,8 +139,14 @@ async function getSitemapEntries(): Promise<SitemapEntry[]> {
   ];
 }
 
+const getCachedSitemapEntries = unstable_cache(
+  getSitemapEntries,
+  ["sitemap-entries-v1"],
+  { revalidate: 86400 },
+);
+
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-  const entries = await getSitemapEntries();
+  const entries = await getCachedSitemapEntries();
 
   return entries.map(({ url, lastModified }) =>
     lastModified === undefined ? { url } : { url, lastModified: new Date(lastModified) },

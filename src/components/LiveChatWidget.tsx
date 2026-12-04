@@ -108,22 +108,12 @@ export default function LiveChatWidget() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const prevMsgCountRef = useRef<number>(0);
 
-  // Initialize persistent visitor ID
-  useEffect(() => {
-    if (visitorId) return;
-
-    const storedVisitorId = getVisitorStorageValue("mecitusta_visitor_id");
-    const nextVisitorId = storedVisitorId ||
-      "vis_" + Math.random().toString(36).substring(2, 11) + Date.now().toString(36);
-    setVisitorId(nextVisitorId);
-  }, [visitorId, setVisitorId]);
-
   // Product page detection
   const isProductPage = pathname?.startsWith("/parcalar/") && pathname !== "/parcalar";
   const productSlug = isProductPage ? pathname.replace("/parcalar/", "") : null;
   const currentProduct = useQuery(
     api.products.getBySlug,
-    productSlug ? { slug: productSlug } : "skip"
+    isOpen && productSlug ? { slug: productSlug } : "skip"
   );
 
   // Live queries & mutations
@@ -164,7 +154,13 @@ export default function LiveChatWidget() {
 
   const handleStartChat = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!visitorId) return;
+    const activeVisitorId =
+      visitorId ||
+      getVisitorStorageValue("mecitusta_visitor_id") ||
+      "vis_" + Math.random().toString(36).substring(2, 11) + Date.now().toString(36);
+    if (activeVisitorId !== visitorId) {
+      setVisitorId(activeVisitorId);
+    }
 
     const formData = new FormData(e.currentTarget);
     const visitorName = (formData.get("visitor-name") as string)?.trim() || "";
@@ -188,7 +184,7 @@ export default function LiveChatWidget() {
     startTransition(async () => {
       try {
         await getOrCreateConversation({
-          visitorId,
+          visitorId: activeVisitorId,
           visitorName: visitorName || undefined,
           visitorPhone: visitorPhone || undefined,
           productCard: productCardPayload,

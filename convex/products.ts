@@ -6,8 +6,24 @@ import type { DataModel, Doc, Id } from "./_generated/dataModel";
 import type { QueryCtx, MutationCtx } from "./_generated/server";
 import { requireAdmin } from "./authz";
 
-async function resolveProductWithCategory(ctx: QueryCtx, p: Doc<"products">) {
-  const product = {
+async function loadCategoryMap(ctx: QueryCtx, products: Doc<"products">[]) {
+  const uniqueIds = [
+    ...new Set(
+      products
+        .map((p) => p.categoryId)
+        .filter((id): id is Id<"categories"> => Boolean(id)),
+    ),
+  ];
+  const categories = await Promise.all(uniqueIds.map((id) => ctx.db.get(id)));
+  const map = new Map<Id<"categories">, Doc<"categories">>();
+  for (const cat of categories) {
+    if (cat) map.set(cat._id, cat);
+  }
+  return map;
+}
+
+function formatProductWithCategory(p: Doc<"products">, cat: Doc<"categories"> | null | undefined) {
+  return {
     _id: p._id,
     _creationTime: p._creationTime,
     title: p.title,
@@ -28,17 +44,22 @@ async function resolveProductWithCategory(ctx: QueryCtx, p: Doc<"products">) {
     isDraft: p.isDraft,
     createdAt: p.createdAt,
     updatedAt: p.updatedAt,
-  };
-  const cat = p.categoryId
-    ? await ctx.db.get(p.categoryId)
-    : null;
-
-  return {
-    ...product,
     categoryName: cat?.name || "Oto Elektronik",
     categorySlug: cat?.slug || "diger",
     category: cat ? { _id: cat._id, name: cat.name, slug: cat.slug } : null,
   };
+}
+
+async function resolveProductWithCategory(ctx: QueryCtx, p: Doc<"products">) {
+  const cat = p.categoryId ? await ctx.db.get(p.categoryId) : null;
+  return formatProductWithCategory(p, cat);
+}
+
+async function resolveProductsWithCategories(ctx: QueryCtx, products: Doc<"products">[]) {
+  const categoryMap = await loadCategoryMap(ctx, products);
+  return products.map((p) =>
+    formatProductWithCategory(p, p.categoryId ? categoryMap.get(p.categoryId) : null),
+  );
 }
 
 async function resolvePublicProduct(ctx: QueryCtx, p: Doc<"products">) {
@@ -58,6 +79,32 @@ async function resolvePublicProduct(ctx: QueryCtx, p: Doc<"products">) {
     ...publicFields,
     tags,
   };
+}
+
+async function resolvePublicCatalogProducts(ctx: QueryCtx, products: Doc<"products">[]) {
+  const categoryMap = await loadCategoryMap(ctx, products);
+  return products.map((p) => {
+    const cat = p.categoryId ? categoryMap.get(p.categoryId) : null;
+    return {
+      _id: p._id,
+      _creationTime: p._creationTime,
+      title: p.title,
+      slug: p.slug,
+      oemNumber: p.oemNumber,
+      categoryId: p.categoryId,
+      brand: p.brand,
+      model: p.model,
+      condition: p.condition,
+      inStock: p.inStock,
+      description: "",
+      images: p.images.slice(0, 1),
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+      categoryName: cat?.name || "Oto Elektronik",
+      categorySlug: cat?.slug || "diger",
+      category: cat ? { _id: cat._id, name: cat.name, slug: cat.slug } : null,
+    };
+  });
 }
 
 type ProductFilterArgs = {
@@ -149,6 +196,26 @@ function productQuery(
 
     return ctx.db.query("products")
       .withIndex("by_brand_and_createdAt", (q) => q.eq("brand", brand))
+      .order("desc");
+  }
+
+  const conditions = selectedValues(args.condition);
+  if (conditions.length === 1) {
+    const condition = conditions[0];
+    return ctx.db.query("products")
+      .withIndex("by_condition_and_createdAt", (q) => q.eq("condition", condition))
+      .order("desc");
+  }
+
+  const stockStatuses = selectedValues(args.stockStatus);
+  if (args.inStockOnly || (stockStatuses.length === 1 && stockStatuses[0] === "in_stock")) {
+    return ctx.db.query("products")
+      .withIndex("by_inStock_and_createdAt", (q) => q.eq("inStock", true))
+      .order("desc");
+  }
+  if (stockStatuses.length === 1 && stockStatuses[0] === "out_of_stock") {
+    return ctx.db.query("products")
+      .withIndex("by_inStock_and_createdAt", (q) => q.eq("inStock", false))
       .order("desc");
   }
 
@@ -315,10 +382,12 @@ export const listPaginated = query({
     const result = await paginateProducts(ctx, args, "published");
     return {
       ...result,
-      page: await Promise.all(result.page.map((product) => resolvePublicProduct(ctx, product))),
+      page: await resolvePublicCatalogProducts(ctx, result.page),
     };
   },
 });
+
+const MAX_MODELS_PER_BRAND = 250;
 
 export const listModelsByBrand = query({
   args: { brand: stringSelectionValidator },
@@ -326,20 +395,100 @@ export const listModelsByBrand = query({
     const brands = selectedValues(args.brand, "Marka", MAX_FILTER_SELECTIONS);
     if (brands.length === 0) return [];
 
-    const productGroups = await Promise.all(brands.map((brand) =>
-      ctx.db
-        .query("products")
-        .withIndex("by_brand_and_model_and_createdAt", (q) => q.eq("brand", brand))
-        .order("desc")
-        .filter((q) => q.neq(q.field("isDraft"), true))
-        .take(1000),
-    ));
+    const distinctModels = new Set<string>();
 
-    return [...new Set(
-      productGroups.flat()
-        .map((product) => product.model?.trim())
-        .filter((model): model is string => Boolean(model)),
-    )].sort((a, b) => a.localeCompare(b, "tr"));
+    await Promise.all(
+      brands.map(async (brand) => {
+        let cursorModel = "";
+        for (let step = 0; step < MAX_MODELS_PER_BRAND; step += 1) {
+          const nextProduct = await ctx.db
+            .query("products")
+            .withIndex("by_brand_and_model_and_createdAt", (q) =>
+              q.eq("brand", brand).gt("model", cursorModel),
+            )
+            .first();
+
+          if (!nextProduct || !nextProduct.model) break;
+          const rawModel = nextProduct.model;
+          cursorModel = rawModel;
+
+          const trimmed = rawModel.trim();
+          if (!trimmed) continue;
+
+          if (nextProduct.isDraft !== true) {
+            distinctModels.add(trimmed);
+            continue;
+          }
+
+          const published = await ctx.db
+            .query("products")
+            .withIndex("by_brand_and_model_and_createdAt", (q) =>
+              q.eq("brand", brand).eq("model", rawModel),
+            )
+            .filter((q) => q.neq(q.field("isDraft"), true))
+            .first();
+          if (published) distinctModels.add(trimmed);
+        }
+      }),
+    );
+
+    return [...distinctModels].sort((a, b) => a.localeCompare(b, "tr"));
+  },
+});
+
+export const listActiveTaxonomyWithProducts = query({
+  args: {},
+  handler: async (ctx) => {
+    const [categories, brands] = await Promise.all([
+      ctx.db
+        .query("categories")
+        .withIndex("by_isActive", (q) => q.eq("isActive", true))
+        .take(200),
+      ctx.db.query("brands").withIndex("by_order").take(200),
+    ]);
+
+    const activeCategories = categories.filter((c) => c.slug.trim().length > 0);
+    const activeBrands = brands.filter(
+      (b) => b.isActive !== false && b.slug.trim().length > 0,
+    );
+
+    const [categoriesWithProducts, brandsWithProducts] = await Promise.all([
+      Promise.all(
+        activeCategories.map(async (category) => {
+          const match = await ctx.db
+            .query("products")
+            .withIndex("by_categoryId", (q) => q.eq("categoryId", category._id))
+            .filter((q) => q.neq(q.field("isDraft"), true))
+            .first();
+          return match
+            ? {
+                slug: category.slug,
+                lastModified:
+                  category.updatedAt ?? category.createdAt ?? category._creationTime,
+              }
+            : null;
+        }),
+      ),
+      Promise.all(
+        activeBrands.map(async (brand) => {
+          const match = await ctx.db
+            .query("products")
+            .withIndex("by_brand", (q) => q.eq("brand", brand.name))
+            .filter((q) => q.neq(q.field("isDraft"), true))
+            .first();
+          return match ? { slug: brand.slug } : null;
+        }),
+      ),
+    ]);
+
+    return {
+      categories: categoriesWithProducts.filter(
+        (item): item is { slug: string; lastModified: number } => item !== null,
+      ),
+      brands: brandsWithProducts.filter(
+        (item): item is { slug: string } => item !== null,
+      ),
+    };
   },
 });
 
@@ -354,7 +503,7 @@ export const listPaginatedAdmin = query({
     const result = await paginateProducts(ctx, args, args.draftStatus ?? "published");
     return {
       ...result,
-      page: await Promise.all(result.page.map((product) => resolveProductWithCategory(ctx, product))),
+      page: await resolveProductsWithCategories(ctx, result.page),
     };
   },
 });
@@ -463,7 +612,7 @@ export const list = query({
       });
     }
 
-    return await Promise.all(filtered.map((p) => resolvePublicProduct(ctx, p)));
+    return await resolvePublicCatalogProducts(ctx, filtered);
   },
 });
 
@@ -476,7 +625,7 @@ export const getFeatured = query({
       .filter((q) => q.neq(q.field("isDraft"), true))
       .take(limit);
 
-    return await Promise.all(items.map((p) => resolvePublicProduct(ctx, p)));
+    return await resolvePublicCatalogProducts(ctx, items);
   },
 });
 
@@ -539,7 +688,7 @@ export const getByOem = query({
       }
     }
 
-    return await Promise.all(matched.map((p) => resolvePublicProduct(ctx, p)));
+    return await resolvePublicCatalogProducts(ctx, matched);
   },
 });
 
@@ -577,7 +726,7 @@ export const search = query({
       }
     }
 
-    return await Promise.all(combined.map((p) => resolvePublicProduct(ctx, p)));
+    return await resolvePublicCatalogProducts(ctx, combined);
   },
 });
 
